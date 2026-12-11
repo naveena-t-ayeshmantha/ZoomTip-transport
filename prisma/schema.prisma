@@ -1,0 +1,169 @@
+// ZoomTIP database schema - MongoDB (Atlas).
+//
+// Notes for MongoDB:
+//  * ids are ObjectIds stored in `_id`
+//  * MongoDB has no composite primary keys, so FavoriteStop has its own id
+//    plus a unique pair
+//  * Prisma emulates relations (onDelete: Cascade / Restrict / SetNull) itself
+//  * "unique" is a unique INDEX, created by `npx prisma db push`
+//  * Prisma 7 has no MongoDB support yet, so this project uses Prisma 6.19
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
+}
+
+// ── Accounts ────────────────────────────────────────────────────────────────
+model User {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  name         String
+  // Passengers must have a phone number. Admins have none. MongoDB's unique
+  // index allows only one document without a phone, so keep a single admin
+  // account (or give every admin a phone number).
+  phone        String?  @unique
+  username     String   @unique // always stored lower-case
+  passwordHash String
+  role         String   @default("PASSENGER") // PASSENGER | ADMIN
+  avatarUrl    String?
+  avatarKey    String? // storage key, used to delete the old file on replace
+  createdAt    DateTime @default(now())
+
+  bookings      Booking[]
+  favorites     FavoriteStop[]
+  notifications Notification[]
+  resets        PasswordReset[]
+}
+
+model PasswordReset {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  codeHash  String // sha256 of the 6-digit code, never stored in clear
+  expiresAt DateTime
+  attempts  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ── Network ────────────────────────────────────────────────────────────────
+model Stop {
+  id   String @id @default(auto()) @map("_id") @db.ObjectId
+  name String @unique
+
+  routeStops RouteStop[]
+  favorites  FavoriteStop[]
+  buses      Bus[] // buses currently at this stop
+}
+
+model Route {
+  id   String @id @default(auto()) @map("_id") @db.ObjectId
+  name String @unique // e.g. "Negombo - Colombo"
+
+  stops RouteStop[]
+  buses Bus[]
+}
+
+model RouteStop {
+  id       String @id @default(auto()) @map("_id") @db.ObjectId
+  routeId  String @db.ObjectId
+  stopId   String @db.ObjectId
+  sequence Int // 1-based order along the route
+
+  route Route @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  stop  Stop  @relation(fields: [stopId], references: [id], onDelete: Restrict)
+
+  @@unique([routeId, stopId])
+  @@unique([routeId, sequence])
+}
+
+model Bus {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  plate         String   @unique
+  routeId       String   @db.ObjectId
+  departure     String // "HH:mm", 24h, daily service
+  fare          Int // Rs per seat
+  capacity      Int      @default(40) // total seats
+  layout        String   @default("2+2") // seats left of the aisle + right of it: 2+2 | 2+1 | 3+2
+  imageUrl      String?
+  imageKey      String?
+  currentStopId String?  @db.ObjectId // null = "Not started"
+  updatedAt     DateTime @updatedAt
+  createdAt     DateTime @default(now())
+
+  route       Route     @relation(fields: [routeId], references: [id], onDelete: Restrict)
+  currentStop Stop?     @relation(fields: [currentStopId], references: [id], onDelete: SetNull)
+  bookings    Booking[]
+}
+
+// ── Passenger data ──────────────────────────────────────────────────────────
+model Booking {
+  id            String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId        String    @db.ObjectId
+  busId         String    @db.ObjectId
+  travelDate    String // "YYYY-MM-DD" in the app time zone
+  seats         Int
+  totalFare     Int // computed on the server from Bus.fare * seats
+  paymentMethod String // ONLINE | CASH
+  paymentStatus String // PENDING | PAID | FAILED
+  status        String    @default("VALID") // VALID | USED | CANCELLED
+  otp           String // 6 digits, shown to the conductor
+  token         String    @unique // random value encoded in the QR code
+  boardedAt     DateTime?
+  createdAt     DateTime  @default(now())
+
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bus         Bus           @relation(fields: [busId], references: [id], onDelete: Restrict)
+  seatNumbers BookingSeat[]
+
+  @@index([userId, createdAt])
+  @@index([busId, travelDate])
+  @@index([otp])
+}
+
+/// One row per reserved seat. The unique index is what makes double-booking
+/// impossible, even when two passengers submit at the same moment. Rows are
+/// deleted when a booking is cancelled, which frees the seat again.
+model BookingSeat {
+  id         String @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId  String @db.ObjectId
+  busId      String @db.ObjectId
+  travelDate String // copy of Booking.travelDate, needed for the unique index
+  seatNumber Int // 1-based, 1..Bus.capacity
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@unique([busId, travelDate, seatNumber])
+  @@index([bookingId])
+}
+
+model FavoriteStop {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  stopId    String   @db.ObjectId
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  stop Stop @relation(fields: [stopId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, stopId])
+  @@index([stopId])
+}
+
+model Notification {
+  id        String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String    @db.ObjectId
+  message   String
+  busId     String?   @db.ObjectId
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
